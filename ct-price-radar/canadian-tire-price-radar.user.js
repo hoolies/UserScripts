@@ -1,12 +1,11 @@
 // ==UserScript==
 // @name         Canadian Tire Price Radar
 // @namespace    ct-price-radar
-// @version      1.0.0
-// @description  On a Canadian Tire product page, show Tirespy price history and compare prices at stores within a radius of your home store.
+// @version      1.1.0
+// @description  On a Canadian Tire product page, show Lowvyn price history and compare prices at stores within a radius of your home store.
 // @match        https://www.canadiantire.ca/*
 // @match        https://canadiantire.ca/*
-// @connect      tirespy.ca
-// @connect      www.tirespy.ca
+// @connect      api.lowvyn.com
 // @connect      api.zippopotam.us
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -42,9 +41,9 @@
     let activeProduct = '';
     let familyCacheKey = '';
     let familyCache = null;
-    let tirespyCache = null;
-    let tirespyCacheKey = '';
-    let scanInfo = null;
+    let lowvynCache = null;
+    let lowvynCacheKey = '';
+    let lowvynRpc = 0;
     let homeOffer = null;
     let pinnedSku = '';
     let storeRows = null;
@@ -201,7 +200,10 @@
     }
 
     function formatDate(iso) {
-        const time = Date.parse(iso);
+        const calendar = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+        const time = calendar
+            ? new Date(Number(calendar[1]), Number(calendar[2]) - 1, Number(calendar[3])).getTime()
+            : Date.parse(iso);
         if (!Number.isFinite(time)) return '';
         return new Date(time).toLocaleDateString(uiLocale(), {
             year: 'numeric',
@@ -210,15 +212,19 @@
         });
     }
 
-    function gmText(url) {
+    function gmRequest(options) {
         return new Promise(function (resolve, reject) {
             GM_xmlhttpRequest({
-                method: 'GET',
-                url: url,
+                method: options.method || 'GET',
+                url: options.url,
+                headers: options.headers,
+                data: options.data,
                 timeout: 20000,
                 onload: function (res) {
                     if (res.status < 200 || res.status >= 300) {
-                        reject(new Error('HTTP ' + res.status));
+                        const error = new Error('HTTP ' + res.status);
+                        error.status = res.status;
+                        reject(error);
                         return;
                     }
                     resolve(res.responseText);
@@ -231,6 +237,10 @@
                 },
             });
         });
+    }
+
+    function gmText(url) {
+        return gmRequest({ method: 'GET', url: url });
     }
 
     async function gmJson(url) {
@@ -291,7 +301,7 @@
         return {
             base: base,
             pCode: base.toLowerCase() + 'p',
-            tirespyCode: base.toUpperCase() + 'P',
+            code: base.toUpperCase() + 'P',
             variant: variant,
         };
     }
@@ -543,32 +553,83 @@
         };
     }
 
-    function matchHistoryVariant(payload, sku) {
-        const variants = (payload && payload.variants) || [];
-        const want = normSku(sku);
-        return variants.find(function (variant) {
-            return normSku(variant.code) === want;
-        }) || variants[0] || null;
-    }
-
-    async function loadTirespy(product) {
-        if (tirespyCache && tirespyCacheKey === product.tirespyCode) return tirespyCache;
-        const url = 'https://tirespy.ca/data/json/en_CA/products/'
-            + encodeURIComponent(product.pCode) + '.json';
-        const payload = await gmJson(url);
-        tirespyCache = payload;
-        tirespyCacheKey = product.tirespyCode;
-        return payload;
-    }
-
-    async function loadScanInfo() {
-        if (scanInfo) return scanInfo;
-        try {
-            scanInfo = await gmJson('https://tirespy.ca/data/json/info.json');
-        } catch (err) {
-            scanInfo = { date: '', missing: true };
+    function parseSseJson(text) {
+        const lines = String(text || '').split(/\r?\n/);
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+            if (lines[i].indexOf('data:') === 0) return JSON.parse(lines[i].slice(5).trim());
         }
-        return scanInfo;
+        return JSON.parse(text);
+    }
+
+    async function lowvynCall(name, args) {
+        lowvynRpc += 1;
+        const text = await gmRequest({
+            method: 'POST',
+            url: 'https://api.lowvyn.com/mcp',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json, text/event-stream',
+                'MCP-Protocol-Version': '2025-03-26',
+            },
+            data: JSON.stringify({
+                jsonrpc: '2.0',
+                id: lowvynRpc,
+                method: 'tools/call',
+                params: { name: name, arguments: args },
+            }),
+        });
+        const message = parseSseJson(text);
+        if (message.error) throw new Error(message.error.message || 'Lowvyn request failed');
+        const result = message.result || {};
+        if (result.isError) {
+            const block = (result.content || [])[0];
+            throw new Error((block && block.text) || 'Lowvyn request failed');
+        }
+        if (result.structuredContent) return result.structuredContent;
+        const block = (result.content || [])[0];
+        if (block && block.text) return JSON.parse(block.text);
+        throw new Error('Lowvyn returned an empty response');
+    }
+
+    function historyLookupUrl(product) {
+        let url;
+        try {
+            url = new URL(page.location.href);
+        } catch (err) {
+            return 'https://www.canadiantire.ca/en/pdp/' + product.pCode + '.html';
+        }
+        const sku = currentSku(product);
+        if (sku) url.searchParams.set('sku', sku);
+        url.hash = '';
+        return url.toString();
+    }
+
+    async function loadLowvyn(product) {
+        const url = historyLookupUrl(product);
+        if (lowvynCache && lowvynCacheKey === url) return lowvynCache;
+        const results = await Promise.all([
+            lowvynCall('get_price_history', { idOrUrl: url, days: 365 }),
+            lowvynCall('get_product', { idOrUrl: url }).catch(function () {
+                return null;
+            }),
+        ]);
+        const history = results[0];
+        const details = results[1];
+        if (historyLookupUrl(product) !== url) return lowvynCache;
+        const points = history && Array.isArray(history.points) ? history.points : [];
+        lowvynCache = {
+            found: Boolean(history && history.found && points.length),
+            points: points,
+            title: (details && details.title) || '',
+            explanation: (details && details.dealExplanation) || '',
+            canonicalUrl: (history && history.found && history.canonicalUrl)
+                || (details && details.found && details.canonicalUrl)
+                || '',
+            checkUrl: (history && history.checkUrl) || (details && details.checkUrl) || '',
+            watchUrl: (details && details.watchUrl) || '',
+        };
+        lowvynCacheKey = url;
+        return lowvynCache;
     }
 
     function setStatus(text) {
@@ -617,20 +678,37 @@
         return pinnedSku || product.variant || product.base;
     }
 
+    function externalLink(className, text, href) {
+        const link = el('a', className, text);
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'noreferrer';
+        return link;
+    }
+
     function renderHistory(product) {
         const root = document.getElementById('ctpr-history');
         if (!root) return;
         clear(root);
-        const heading = el('h2', 'ctpr-h', 'Price history');
-        root.appendChild(heading);
-        const chartLink = el('a', 'ctpr-chart', 'Open the Tirespy chart');
-        chartLink.href = 'https://tirespy.ca/product/' + product.tirespyCode;
-        chartLink.target = '_blank';
-        chartLink.rel = 'noreferrer';
-        root.appendChild(chartLink);
+        const payload = lowvynCache;
+        root.appendChild(el('h2', 'ctpr-h', 'Price history'));
+        const links = el('p', 'ctpr-links');
+        const chartHref = (payload && payload.canonicalUrl)
+            || (payload && payload.checkUrl)
+            || ('https://lowvyn.com/check-deal?url=' + encodeURIComponent(historyLookupUrl(product)));
+        links.appendChild(externalLink(
+            'ctpr-chart',
+            payload && payload.canonicalUrl ? 'Open the Lowvyn chart' : 'Track this on Lowvyn',
+            chartHref,
+        ));
+        if (payload && payload.watchUrl && payload.found) {
+            links.appendChild(document.createTextNode(' · '));
+            links.appendChild(externalLink('', 'Email when it drops', payload.watchUrl));
+        }
+        root.appendChild(links);
 
         if (!historyStats) {
-            root.appendChild(el('p', 'ctpr-muted', 'Tirespy has no saved history for this product.'));
+            root.appendChild(el('p', 'ctpr-muted', 'Lowvyn has no saved history for this product.'));
             return;
         }
         const stats = historyStats;
@@ -640,30 +718,26 @@
         list.appendChild(el('li', '', 'Highest ' + money(stats.high.price) + ' on ' + formatDate(stats.high.date)));
         list.appendChild(el('li', '', 'Last recorded ' + money(stats.last.price) + ' on ' + formatDate(stats.last.date)));
         root.appendChild(list);
-
-        if (scanInfo && scanInfo.date) {
-            const age = Date.now() - Date.parse(scanInfo.date);
-            if (Number.isFinite(age) && age > 3 * 24 * 60 * 60 * 1000) {
-                root.appendChild(el(
-                    'p',
-                    'ctpr-note',
-                    'Tirespy last scanned prices on ' + formatDate(scanInfo.date)
-                        + '. History before that date is still shown. Prices after it are not.',
-                ));
-            }
+        root.appendChild(el(
+            'p',
+            'ctpr-note',
+            'Lowvyn records the Toronto store (store 64). Your store can differ.',
+        ));
+        if (payload && payload.explanation) {
+            root.appendChild(el('p', 'ctpr-verdict', payload.explanation));
         }
 
         if (homeOffer && homeOffer.price != null) {
             const delta = homeOffer.price - stats.low.price;
             let sentence;
             if (Math.abs(delta) < 0.005) {
-                sentence = 'Your store is at the lowest recorded price, ' + money(homeOffer.price) + '.';
+                sentence = 'Your store matches the lowest price Lowvyn recorded, ' + money(homeOffer.price) + '.';
             } else if (delta > 0) {
                 sentence = 'Your store is ' + money(homeOffer.price) + ', which is '
-                    + money(delta) + ' above the lowest recorded price.';
+                    + money(delta) + ' above the lowest price Lowvyn recorded.';
             } else {
                 sentence = 'Your store is ' + money(homeOffer.price) + ', which is '
-                    + money(Math.abs(delta)) + ' under the lowest price Tirespy recorded.';
+                    + money(Math.abs(delta)) + ' under the lowest price Lowvyn recorded.';
             }
             root.appendChild(el('p', 'ctpr-verdict', sentence));
         }
@@ -813,7 +887,9 @@
             if (!product) return;
             homeOffer = null;
             storeRows = null;
-            applyHistory(product);
+            refreshHistory(product).catch(function (err) {
+                setStatus(err.message || String(err));
+            });
             const settings = readSettings();
             if (settings.storeId) {
                 refreshHome(product, settings).catch(function (err) {
@@ -826,16 +902,23 @@
     }
 
     function applyHistory(product) {
-        const sku = currentSku(product);
-        const variant = matchHistoryVariant(tirespyCache, sku);
-        historyStats = summarizeHistory(variant && variant.priceHistory);
+        historyStats = lowvynCache && lowvynCache.found
+            ? summarizeHistory(lowvynCache.points)
+            : null;
         const title = document.getElementById('ctpr-product');
         if (title) {
-            title.textContent = (tirespyCache && tirespyCache.title)
+            title.textContent = (lowvynCache && lowvynCache.title)
                 || (familyCache && familyCache.name)
-                || ('Product ' + product.tirespyCode);
+                || ('Product ' + product.code);
         }
         renderHistory(product);
+    }
+
+    async function refreshHistory(product) {
+        const url = historyLookupUrl(product);
+        await loadLowvyn(product);
+        if (historyLookupUrl(product) !== url) return;
+        applyHistory(product);
     }
 
     function updateDetected() {
@@ -1034,49 +1117,52 @@
             return;
         }
         showPanel(true);
-        if (product.base === activeProduct && (historyStats || tirespyCache)) {
+        if (product.base === activeProduct && lowvynCache && lowvynCacheKey === historyLookupUrl(product)) {
             applyHistory(product);
             return;
         }
         activeProduct = product.base;
         pinnedSku = '';
+        const skuHost = document.getElementById('ctpr-sku-host');
+        if (skuHost) clear(skuHost);
         homeOffer = null;
         storeRows = null;
         historyStats = null;
-        tirespyCache = null;
+        lowvynCache = null;
+        lowvynCacheKey = '';
         familyCache = null;
         const token = ++runToken;
         setStatus('');
         renderResults('');
         const title = document.getElementById('ctpr-product');
-        if (title) title.textContent = 'Product ' + product.tirespyCode;
+        if (title) title.textContent = 'Product ' + product.code;
         const historyRoot = document.getElementById('ctpr-history');
         if (historyRoot) {
             clear(historyRoot);
             historyRoot.appendChild(el('p', 'ctpr-muted', 'Loading price history…'));
         }
         try {
-            const results = await Promise.all([
-                loadTirespy(product),
-                loadScanInfo(),
-            ]);
+            await loadLowvyn(product);
             if (token !== runToken) return;
-            tirespyCache = results[0];
             applyHistory(product);
         } catch (err) {
             if (token !== runToken) return;
             historyStats = null;
-            tirespyCache = null;
+            lowvynCache = null;
+            lowvynCacheKey = '';
             const root = document.getElementById('ctpr-history');
             if (root) {
                 clear(root);
                 root.appendChild(el('h2', 'ctpr-h', 'Price history'));
-                root.appendChild(el('p', 'ctpr-muted', 'Tirespy history is unavailable for this product (' + (err.message || 'error') + ').'));
-                const chartLink = el('a', 'ctpr-chart', 'Try the Tirespy page');
-                chartLink.href = 'https://tirespy.ca/product/' + product.tirespyCode;
-                chartLink.target = '_blank';
-                chartLink.rel = 'noreferrer';
-                root.appendChild(chartLink);
+                const detail = err && err.status === 429
+                    ? 'Lowvyn rate limit reached. Try again in a minute.'
+                    : 'Lowvyn history is unavailable for this product (' + (err.message || 'error') + ').';
+                root.appendChild(el('p', 'ctpr-muted', detail));
+                root.appendChild(externalLink(
+                    'ctpr-chart',
+                    'Open Lowvyn',
+                    'https://lowvyn.com/check-deal?url=' + encodeURIComponent(historyLookupUrl(product)),
+                ));
             }
         }
         const settings = readSettings();
