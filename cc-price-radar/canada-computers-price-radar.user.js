@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Canada Computers Price Radar
 // @namespace    cc-price-radar
-// @version      1.0.0
+// @version      1.0.1
+// @updateURL    https://raw.githubusercontent.com/hoolies/UserScripts/main/cc-price-radar/canada-computers-price-radar.user.js
+// @downloadURL  https://raw.githubusercontent.com/hoolies/UserScripts/main/cc-price-radar/canada-computers-price-radar.user.js
 // @description  On a Canada Computers product page, show Lowvyn price history and which nearby stores have that product in stock.
 // @match        https://www.canadacomputers.com/*
 // @match        https://canadacomputers.com/*
@@ -15,7 +17,9 @@
 // @noframes
 // ==/UserScript==
 //
-// Install: Tampermonkey → Create a new script → paste this file → Save.
+// Install: open the raw URL below. Tampermonkey installs it and checks that URL for updates.
+// A newer copy is installed only when @version here is higher than the installed copy.
+// https://raw.githubusercontent.com/hoolies/UserScripts/main/cc-price-radar/canada-computers-price-radar.user.js
 // Open a product page. Set your home store (or click "Use page store") and the radius.
 
 (function () {

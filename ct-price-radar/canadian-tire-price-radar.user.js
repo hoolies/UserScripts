@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Canadian Tire Price Radar
 // @namespace    ct-price-radar
-// @version      1.1.0
+// @version      1.1.1
+// @updateURL    https://raw.githubusercontent.com/hoolies/UserScripts/main/ct-price-radar/canadian-tire-price-radar.user.js
+// @downloadURL  https://raw.githubusercontent.com/hoolies/UserScripts/main/ct-price-radar/canadian-tire-price-radar.user.js
 // @description  On a Canadian Tire product page, show Lowvyn price history and compare prices at stores within a radius of your home store.
 // @match        https://www.canadiantire.ca/*
 // @match        https://canadiantire.ca/*
@@ -16,7 +18,9 @@
 // @noframes
 // ==/UserScript==
 //
-// Install: Tampermonkey → Create a new script → paste this file → Save.
+// Install: open the raw URL below. Tampermonkey installs it and checks that URL for updates.
+// A newer copy is installed only when @version here is higher than the installed copy.
+// https://raw.githubusercontent.com/hoolies/UserScripts/main/ct-price-radar/canadian-tire-price-radar.user.js
 // Open a product page. Set your home store (or click "Use page store") and the radius.
 
 (function () {
