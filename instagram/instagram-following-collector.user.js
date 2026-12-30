@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram Following Collector
 // @namespace    https://local.instagram-following-collector
-// @version      1.6.5
+// @version      1.6.6
 // @description  Collect accounts you follow and export handle, name, category, location, professional category, profile URL, and bio.
 // @author       local
 // @match        https://www.instagram.com/*
@@ -24,7 +24,7 @@
 ((root) => {
     "use strict";
 
-    const SCRIPT_VERSION = "1.6.5";
+    const SCRIPT_VERSION = "1.6.6";
     const STORAGE_STATE = "ifc_state_v1";
     const STORAGE_ROWS = "ifc_rows_v1";
     const STORAGE_OVERRIDES = "ifc_overrides_v1";
@@ -73,6 +73,7 @@
     const WORKER_RUN_KEY = "ifc_run";
     const WORKER_SLOTS = 1;
     const MAX_FOLLOWING_SCROLLS = 400;
+    const WORKER_ALIVE_MS = 5000;
     const STABLE_SCROLL_LIMIT = 6;
     const ENRICH_CONCURRENCY = 3;
     const SKIP_LINE = /followers|following|posts|follow|message|edit profile|view archive|threads|more$|following collector|^(hide|verbose|verbose on|copy|copy verbose|export verbose|collect following|fast scan|pause|resume|play)$/i
@@ -680,6 +681,15 @@
 
     const stableScrollLimit = () => {
         return isFixtureHost() ? 3 : STABLE_SCROLL_LIMIT;
+    }
+
+    const followingScrollBudget = (expected, already) => {
+        const total = Math.max(Number(expected) || 0, Number(already) || 0, 1);
+        return Math.max(MAX_FOLLOWING_SCROLLS, total * 3 + 120);
+    }
+
+    const workerLooksAlive = (state) => {
+        return Boolean(state && state.heartbeatAt && Date.now() - state.heartbeatAt < WORKER_ALIVE_MS);
     }
 
     const pageWindow = () => {
@@ -1295,6 +1305,7 @@
             progressSignature: "",
             runId: 0,
             mode: "full",
+            listScrolls: 0,
             log: [],
         };
     }
@@ -1310,6 +1321,7 @@
             Number(state.progressTotal) || 0,
             (state.handles || []).length,
             (state.enrichedHandles || []).length,
+            Number(state.listScrolls) || 0,
         ].join(":");
         if (signature !== state.progressSignature) {
             state.progressSignature = signature;
@@ -1896,11 +1908,14 @@
         await waitFor(() => Boolean(expectedFollowingCount()), 8000);
         const expected = expectedFollowingCount();
         state = loadState();
-        state.progressCurrent = 0;
-        state.progressTotal = expected || 0;
+        const already = (state.partialHandles || []).length;
+        state.progressCurrent = already;
+        state.progressTotal = expected || already;
         saveState(state);
         noteActivity(expected
-            ? "Opening the following list (0/" + expected + ")"
+            ? (already
+                ? "Opening the following list (" + already + "/" + expected + ")"
+                : "Opening the following list (0/" + expected + ")")
             : "Opening the following list");
 
         let dialog = followingDialog();
@@ -1925,7 +1940,8 @@
             seen.set(handle, { handle, name: (saved && saved.name) || "", verified: Boolean(saved && saved.verified) });
         }
         let stable = 0;
-        for (let i = 0; i < MAX_FOLLOWING_SCROLLS; i += 1) {
+        const scrollBudget = followingScrollBudget(expected, seen.size);
+        for (let i = 0; i < scrollBudget; i += 1) {
             if (loadState().phase === "paused") {
                 state = loadState();
                 state.partialHandles = Array.from(seen.keys());
@@ -1961,17 +1977,33 @@
                     }
                 }
             }
+            const catchingUp = added === 0
+                && batch.length > 0
+                && batch.every((item) => seen.has(item.handle))
+                && seen.size > 0
+                && (!expected || seen.size < expected);
             state = loadState();
             state.partialHandles = Array.from(seen.keys());
             state.progressCurrent = seen.size;
             state.progressTotal = expected || seen.size;
+            state.listScrolls = i + 1;
             saveState(state);
-            noteActivity(expected
-                ? "Scrolling the following list: " + seen.size + "/" + expected
-                : "Scrolling the following list: " + seen.size + " accounts");
+            noteActivity(catchingUp
+                ? (expected
+                    ? "Catching up in the following list: " + seen.size + "/" + expected
+                    : "Catching up in the following list: " + seen.size + " accounts")
+                : (expected
+                    ? "Scrolling the following list: " + seen.size + "/" + expected
+                    : "Scrolling the following list: " + seen.size + " accounts"));
             seedRowsFromFollowing(seen);
             if (expected && seen.size >= expected) {
                 break;
+            }
+            if (catchingUp) {
+                stable = 0;
+                scrollFollowingList(dialog, true);
+                await sleep(scrollWaitMs());
+                continue;
             }
             if (added === 0) {
                 stable += 1;
@@ -2002,6 +2034,14 @@
         const handles = Array.from(seen.keys());
         if (!handles.length) {
             throw new Error("No following accounts were found. Confirm you are signed in and on your own profile.");
+        }
+        if (expected && handles.length < expected) {
+            state = loadState();
+            state.partialHandles = handles;
+            state.progressCurrent = handles.length;
+            state.progressTotal = expected;
+            saveState(state);
+            throw new Error("Following list stopped at " + handles.length + "/" + expected + ". Click play to continue.");
         }
         state = loadState();
         state.handles = handles;
@@ -2532,11 +2572,18 @@
             }
             state.message = "Resuming…";
             state.progressAt = Date.now();
-            state.runId = Date.now();
+            const reuseWorker = !isFixtureHost() && workerLooksAlive(state);
+            if (!reuseWorker) {
+                state.runId = Date.now();
+            }
             saveState(state);
             renderPanel();
             if (!isFixtureHost()) {
                 releasePanelTab();
+                if (reuseWorker) {
+                    noteActivity("Resuming in the open collector tab.");
+                    return;
+                }
                 const opened = openListWorker(state.owner);
                 if (!opened) {
                     const failed = loadState();
@@ -3210,6 +3257,11 @@
                 }
                 renderPanel();
                 return;
+            }
+            if (state.phase === "collecting_following" || state.phase === "enriching" || state.phase === "paused") {
+                const beat = loadState();
+                beat.heartbeatAt = Date.now();
+                saveState(beat);
             }
             if (state.phase === "enriching") {
                 maybeOpenProfileWorkers();
