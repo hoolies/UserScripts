@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram Following Collector
 // @namespace    https://local.instagram-following-collector
-// @version      1.6.8
+// @version      1.6.9
 // @updateURL    https://raw.githubusercontent.com/hoolies/UserScripts/main/instagram/instagram-following-collector.user.js
 // @downloadURL  https://raw.githubusercontent.com/hoolies/UserScripts/main/instagram/instagram-following-collector.user.js
 // @description  Collect accounts you follow and export handle, name, category, location, professional category, profile URL, and bio.
@@ -26,7 +26,7 @@
 ((root) => {
     "use strict";
 
-    const SCRIPT_VERSION = "1.6.8";
+    const SCRIPT_VERSION = "1.6.9";
     const STORAGE_STATE = "ifc_state_v1";
     const STORAGE_ROWS = "ifc_rows_v1";
     const STORAGE_OVERRIDES = "ifc_overrides_v1";
@@ -106,6 +106,7 @@
             } else {
                 path = path.split("?")[0].split("#")[0];
             }
+            path = path.replace(/^\/_u\//, "/");
         } catch (err) {
             return null;
         }
@@ -566,6 +567,71 @@
         }
     }
 
+    const followingAccount = (handle, name) => {
+        const parsed = parseHandleFromHref("/" + String(handle || "").replace(/^@/, "") + "/");
+        if (!parsed) {
+            return null;
+        }
+        return {
+            handle: parsed,
+            name: usableDisplayName(name, parsed) || "",
+        };
+    }
+
+    const accountsFromFollowingList = (list) => {
+        const accounts = [];
+        const seen = new Set();
+        for (const item of list || []) {
+            const entry = item && Array.isArray(item.string_list_data) ? item.string_list_data[0] : null;
+            const fromHref = entry ? parseHandleFromHref(entry.href) : null;
+            const account = followingAccount(
+                fromHref || (entry && entry.value) || (item && (item.username || item.handle)) || "",
+                (item && (item.full_name || item.name || item.title)) || ""
+            );
+            if (!account || seen.has(account.handle)) {
+                continue;
+            }
+            seen.add(account.handle);
+            accounts.push(account);
+        }
+        return accounts;
+    }
+
+    const parseFollowingExport = (text) => {
+        const raw = String(text || "").replace(/^\uFEFF/, "").trim();
+        if (!raw) {
+            return [];
+        }
+        if (raw[0] === "{" || raw[0] === "[") {
+            let data;
+            try {
+                data = JSON.parse(raw);
+            } catch (err) {
+                return [];
+            }
+            if (Array.isArray(data)) {
+                return accountsFromFollowingList(data);
+            }
+            if (data && Array.isArray(data.relationships_following)) {
+                return accountsFromFollowingList(data.relationships_following);
+            }
+            return [];
+        }
+        const accounts = [];
+        const seen = new Set();
+        const pattern = /https?:\/\/(?:www\.)?instagram\.com\/(?:_u\/)?([A-Za-z0-9._]+)/gi;
+        let match = pattern.exec(raw);
+        while (match) {
+            const account = followingAccount(match[1], "");
+            if (account && !seen.has(account.handle)) {
+                seen.add(account.handle);
+                accounts.push(account);
+            }
+            match = pattern.exec(raw);
+        }
+        return accounts;
+    }
+
     const verboseUrlUseful = (url) => {
         const value = String(url || "");
         if (!value) {
@@ -601,6 +667,7 @@
         nameFromFollowingText,
         textLooksVerified,
         followingCountFromText,
+        parseFollowingExport,
         safeUrl,
         verboseUrlUseful,
         SCRIPT_VERSION,
@@ -2525,6 +2592,53 @@
         return new Date().toISOString().slice(0, 10);
     }
 
+    const importOfficialExport = (file) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const accounts = parseFollowingExport(reader.result);
+            if (!accounts.length) {
+                const failed = loadState();
+                failed.phase = "error";
+                failed.message = "That file did not contain a following list. Choose Instagram's following.json, not the followers file.";
+                saveState(failed);
+                renderPanel();
+                return;
+            }
+            saveRows(accounts.map((account) => applyClassification({
+                handle: account.handle,
+                name: account.name || "",
+                category: "unknown",
+                location: "",
+                bio: "",
+                is_private: false,
+                profile_url: "https://www.instagram.com/" + account.handle + "/",
+                source: "instagram_export",
+                needs_review: true,
+            })));
+            saveClaims({});
+            const state = defaultState();
+            state.phase = "done";
+            state.mode = "fast";
+            state.owner = loadState().owner || signedInUsername || "";
+            state.handles = accounts.map((account) => account.handle);
+            state.partialHandles = state.handles.slice();
+            state.progressCurrent = accounts.length;
+            state.progressTotal = accounts.length;
+            state.message = "Imported " + accounts.length + " followed accounts. Category and location are not in Instagram's export.";
+            saveState(state);
+            notifyDone(state.message);
+            renderPanel();
+        };
+        reader.onerror = () => {
+            const failed = loadState();
+            failed.phase = "error";
+            failed.message = "Could not read that export file.";
+            saveState(failed);
+            renderPanel();
+        };
+        reader.readAsText(file);
+    }
+
     const startCollection = async (mode) => {
         const ownerInput = root.document.getElementById("ifc-owner");
         const typed = ((ownerInput && ownerInput.value) || "").trim().replace(/^@/, "");
@@ -2778,6 +2892,15 @@
             return;
         }
         panel.dataset.bound = "1";
+        const importInput = panel.querySelector("[data-ifc-action='import-file']");
+        if (importInput) {
+            importInput.addEventListener("change", () => {
+                const file = importInput.files && importInput.files[0];
+                if (file) {
+                    importOfficialExport(file);
+                }
+            });
+        }
         panel.addEventListener("click", (event) => {
             const button = event.target.closest("[data-ifc-action]");
             const menu = panel.querySelector(".ifc-download-menu");
@@ -2820,6 +2943,14 @@
             }
             if (action === "fast") {
                 startCollection("fast");
+                return;
+            }
+            if (action === "import") {
+                const input = panel.querySelector("[data-ifc-action='import-file']");
+                if (input) {
+                    input.value = "";
+                    input.click();
+                }
                 return;
             }
             if (action === "pause") {
@@ -2924,7 +3055,7 @@
         }
 
         panel.classList.remove("ifc-collapsed");
-        if (!panel.querySelector(".ifc-shell") || !panel.querySelector(".ifc-playpause") || !panel.querySelector(".ifc-done") || !panel.querySelector("[data-ifc-action='download-toggle']")) {
+        if (!panel.querySelector(".ifc-shell") || !panel.querySelector(".ifc-playpause") || !panel.querySelector(".ifc-done") || !panel.querySelector("[data-ifc-action='download-toggle']") || !panel.querySelector("[data-ifc-action='import']")) {
             panel.innerHTML = `
                 <div class="ifc-shell">
                     <header>
@@ -2967,6 +3098,8 @@
                     <footer class="ifc-actions">
                         <button type="button" data-ifc-action="start">Collect following</button>
                         <button type="button" class="secondary" data-ifc-action="fast">Fast scan</button>
+                        <button type="button" class="secondary" data-ifc-action="import">Import export</button>
+                        <input type="file" data-ifc-action="import-file" accept=".json,.html,.htm,application/json,text/html" hidden>
                         <div class="ifc-download" hidden>
                             <button type="button" class="ifc-done-btn" data-ifc-action="download-toggle" title="Download" aria-label="Download">
                                 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -2991,6 +3124,10 @@
         }
         panel.querySelector("[data-ifc-action='start']").disabled = busy;
         panel.querySelector("[data-ifc-action='fast']").disabled = busy;
+        const importButton = panel.querySelector("[data-ifc-action='import']");
+        if (importButton) {
+            importButton.disabled = busy;
+        }
         panel.querySelector(".ifc-status").textContent = state.message || "Ready.";
         panel.querySelector(".ifc-progress > span").style.width = `${progressWidth}%`;
         const playPause = panel.querySelector(".ifc-playpause");
