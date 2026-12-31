@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Instagram Following Collector
 // @namespace    https://local.instagram-following-collector
-// @version      1.6.6
+// @version      1.6.8
+// @updateURL    https://raw.githubusercontent.com/hoolies/UserScripts/main/instagram/instagram-following-collector.user.js
+// @downloadURL  https://raw.githubusercontent.com/hoolies/UserScripts/main/instagram/instagram-following-collector.user.js
 // @description  Collect accounts you follow and export handle, name, category, location, professional category, profile URL, and bio.
 // @author       local
 // @match        https://www.instagram.com/*
@@ -24,7 +26,7 @@
 ((root) => {
     "use strict";
 
-    const SCRIPT_VERSION = "1.6.6";
+    const SCRIPT_VERSION = "1.6.8";
     const STORAGE_STATE = "ifc_state_v1";
     const STORAGE_ROWS = "ifc_rows_v1";
     const STORAGE_OVERRIDES = "ifc_overrides_v1";
@@ -73,7 +75,8 @@
     const WORKER_RUN_KEY = "ifc_run";
     const WORKER_SLOTS = 1;
     const MAX_FOLLOWING_SCROLLS = 400;
-    const WORKER_ALIVE_MS = 5000;
+    const WORKER_ALIVE_MS = 180000;
+    const STALL_MS = 90000;
     const STABLE_SCROLL_LIMIT = 6;
     const ENRICH_CONCURRENCY = 3;
     const SKIP_LINE = /followers|following|posts|follow|message|edit profile|view archive|threads|more$|following collector|^(hide|verbose|verbose on|copy|copy verbose|export verbose|collect following|fast scan|pause|resume|play)$/i
@@ -964,6 +967,9 @@
     }
 
     const noteActivity = (text) => {
+        if (!isFixtureHost() && isWorkerTab() && !isCurrentWorker()) {
+            return;
+        }
         const state = loadState();
         const stamp = new Date().toLocaleTimeString();
         state.heartbeatAt = Date.now();
@@ -1315,6 +1321,9 @@
     }
 
     const saveState = (state) => {
+        if (!isFixtureHost() && isWorkerTab() && !isCurrentWorker()) {
+            return;
+        }
         const signature = [
             state.phase || "",
             Number(state.progressCurrent) || 0,
@@ -1330,6 +1339,15 @@
         const previous = storageGet(STORAGE_STATE, {});
         if (previous && Number(previous.heartbeatAt) > Number(state.heartbeatAt || 0)) {
             state.heartbeatAt = previous.heartbeatAt;
+        }
+        if (
+            previous
+            && previous.phase === "collecting_following"
+            && state.phase === "collecting_following"
+            && (previous.partialHandles || []).length > (state.partialHandles || []).length
+        ) {
+            state.partialHandles = previous.partialHandles;
+            state.progressCurrent = Math.max(Number(state.progressCurrent) || 0, (previous.partialHandles || []).length);
         }
         storageSet(STORAGE_STATE, state);
     }
@@ -1942,6 +1960,9 @@
         let stable = 0;
         const scrollBudget = followingScrollBudget(expected, seen.size);
         for (let i = 0; i < scrollBudget; i += 1) {
+            if (!isFixtureHost() && !isCurrentWorker()) {
+                return;
+            }
             if (loadState().phase === "paused") {
                 state = loadState();
                 state.partialHandles = Array.from(seen.keys());
@@ -2001,8 +2022,15 @@
             }
             if (catchingUp) {
                 stable = 0;
+                const before = batch.map((item) => item.handle).join(",");
                 scrollFollowingList(dialog, true);
                 await sleep(scrollWaitMs());
+                await waitFor(() => {
+                    const nextDialog = followingDialog() || dialog;
+                    const next = collectHandlesFrom(nextDialog || root.document.createElement("div"), owner);
+                    const after = next.map((item) => item.handle).join(",");
+                    return after !== before || next.some((item) => !seen.has(item.handle));
+                }, tabIsHidden() ? 8000 : 5000);
                 continue;
             }
             if (added === 0) {
@@ -2466,6 +2494,9 @@
                 }
             }
         } catch (err) {
+            if (!isFixtureHost() && !isCurrentWorker()) {
+                return;
+            }
             const failed = loadState();
             failed.phase = "error";
             failed.message = err && err.message ? err.message : String(err);
@@ -2558,7 +2589,7 @@
         const state = loadState();
         const stalledBusy = (state.phase === "collecting_following" || state.phase === "enriching")
             && state.progressAt
-            && Date.now() - state.progressAt >= 20000;
+            && Date.now() - state.progressAt >= STALL_MS;
         if (state.phase === "paused" || state.phase === "error" || stalledBusy) {
             const enriched = (state.enrichedHandles || []).length;
             if (state.mode === "fast" && state.handles.length) {
@@ -2802,7 +2833,7 @@
             if (action === "pause-toggle") {
                 const current = loadState();
                 const running = current.phase === "collecting_following" || current.phase === "enriching";
-                const stalled = running && current.progressAt && Date.now() - current.progressAt >= 20000;
+                const stalled = running && current.progressAt && Date.now() - current.progressAt >= STALL_MS;
                 if (running && !stalled) {
                     pauseCollection();
                 } else {
@@ -2875,7 +2906,7 @@
             state, rows, owner, busy, progressTotal, progressCurrent, progressWidth,
             namedCount, locatedCount, labeledCount, heartbeatAge, progressAge, activeHandles, ui,
         } = metrics;
-        const stalled = busy && progressAge != null && progressAge >= 20;
+        const stalled = busy && progressAge != null && progressAge >= Math.round(STALL_MS / 1000);
         const ringLength = 97.4;
         const ringOffset = ringLength * (1 - progressWidth / 100);
 
